@@ -30,27 +30,29 @@ jobs:
     timeout-minutes: 360
     env:
       DEVICE: ${{ inputs.device }}
-      FOX_DIR: ${{ github.workspace }}/../fox_12.1
+      FOX_DIR: ${{ github.workspace }}/fox_12.1
     steps:
+      # Merge the root disk and the /mnt temp disk into one large volume at the workspace.
+      # (Run 1 died with "No space left on device" while syncing sources to the root disk.)
+      - name: Maximize build space
+        uses: easimon/maximize-build-space@v10
+        with:
+          root-reserve-mb: 6144
+          temp-reserve-mb: 1024
+          swap-size-mb: 12288
+          remove-dotnet: "true"
+          remove-android: "true"
+          remove-haskell: "true"
+          remove-codeql: "true"
+          remove-docker-images: "true"
+
       - name: Checkout this repo
         uses: actions/checkout@v4
-
-      - name: Free disk space
-        uses: jlumbroso/free-disk-space@v1.3.1
         with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: false
+          path: src
 
-      - name: Add swap
-        run: |
-          sudo fallocate -l 12G /swapfile2 && sudo chmod 600 /swapfile2
-          sudo mkswap /swapfile2 && sudo swapon /swapfile2
-          free -h && df -h
+      - name: Show disk space
+        run: df -h && free -h
 
       - name: Install build dependencies
         run: |
@@ -70,9 +72,10 @@ jobs:
 
       - name: Sync OrangeFox fox_12.1 sources
         run: |
-          git clone --depth 1 https://gitlab.com/OrangeFox/sync.git ~/ofox_sync
-          cd ~/ofox_sync
-          ./orangefox_sync.sh --branch 12.1 --path "$(realpath -m "$FOX_DIR")"
+          git clone --depth 1 https://gitlab.com/OrangeFox/sync.git "$GITHUB_WORKSPACE/ofox_sync"
+          cd "$GITHUB_WORKSPACE/ofox_sync"
+          ./orangefox_sync.sh --branch 12.1 --path "$FOX_DIR"
+          df -h "$GITHUB_WORKSPACE"
 
       - name: Clone device trees
         run: |
@@ -92,7 +95,7 @@ jobs:
           cd "$FOX_DIR"
           export FOX_BUILD_DEVICE="$DEVICE"
           export OF_MAINTAINER="${{ inputs.maintainer }}"
-          source "$GITHUB_WORKSPACE/fox/vars.sh"
+          source "$GITHUB_WORKSPACE/src/fox/vars.sh"
           export ALLOW_MISSING_DEPENDENCIES=true
           export LC_ALL=C
           set +e
@@ -105,7 +108,7 @@ jobs:
         run: |
           OUT="$FOX_DIR/out/target/product/$DEVICE"
           ls -la "$OUT" | grep -i -E "recovery|orangefox" || true
-          bash "$GITHUB_WORKSPACE/scripts/samsung_finalize.sh" "$OUT/recovery.img" "$GITHUB_WORKSPACE/release"
+          bash "$GITHUB_WORKSPACE/src/scripts/samsung_finalize.sh" "$OUT/recovery.img" "$GITHUB_WORKSPACE/release"
           cp -v "$OUT"/OrangeFox*.zip "$GITHUB_WORKSPACE/release/" 2>/dev/null || true
 
       - name: Upload artifacts
