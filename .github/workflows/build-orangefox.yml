@@ -1,0 +1,129 @@
+name: Build OrangeFox (Galaxy Tab S9+)
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "Codename: gts9pwifi = SM-X810 (Wi-Fi), gts9p = SM-X816B (5G)"
+        type: choice
+        options: [gts9pwifi, gts9p]
+        default: gts9pwifi
+      device_tree_url:
+        description: "Device tree git URL prefix (the codename is appended)"
+        default: "https://github.com/dmXq-twrp-development/android_device_samsung_"
+      device_tree_branch:
+        default: "android-12.1"
+      common_tree_url:
+        default: "https://github.com/dmXq-twrp-development/android_device_samsung_sm8550-common"
+      common_tree_branch:
+        default: "android-12.1"
+      maintainer:
+        description: "Name shown in OrangeFox"
+        default: "unofficial"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    env:
+      DEVICE: ${{ inputs.device }}
+      FOX_DIR: ${{ github.workspace }}/../fox_12.1
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      - name: Add swap
+        run: |
+          sudo fallocate -l 12G /swapfile2 && sudo chmod 600 /swapfile2
+          sudo mkswap /swapfile2 && sudo swapon /swapfile2
+          free -h && df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib git gnupg gperf \
+            imagemagick lib32readline-dev lib32z1-dev libelf-dev liblz4-tool lz4 libsdl1.2-dev \
+            libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools \
+            xsltproc zip zlib1g-dev python3 python-is-python3 cpio unzip openjdk-11-jdk
+          mkdir -p ~/bin
+          curl -sS https://storage.googleapis.com/git-repo-downloads/repo -o ~/bin/repo
+          chmod +x ~/bin/repo
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          git config --global user.name  "github-actions"
+          git config --global user.email "github-actions@users.noreply.github.com"
+          git config --global color.ui false
+
+      - name: Sync OrangeFox fox_12.1 sources
+        run: |
+          git clone --depth 1 https://gitlab.com/OrangeFox/sync.git ~/ofox_sync
+          cd ~/ofox_sync
+          ./orangefox_sync.sh --branch 12.1 --path "$(realpath -m "$FOX_DIR")"
+
+      - name: Clone device trees
+        run: |
+          cd "$FOX_DIR"
+          git clone --depth 1 -b "${{ inputs.device_tree_branch }}" \
+            "${{ inputs.device_tree_url }}${DEVICE}" "device/samsung/${DEVICE}"
+          git clone --depth 1 -b "${{ inputs.common_tree_branch }}" \
+            "${{ inputs.common_tree_url }}" device/samsung/sm8550-common
+          # dependency declared in twrp.dependencies of both trees
+          [ -d device/qcom/twrp-common ] || git clone --depth 1 -b android-12.1 \
+            https://github.com/TeamWin/android_device_qcom_twrp-common device/qcom/twrp-common
+          # TWRP product names are fine for fox_12.1, but make sure the lunch target exists
+          grep -n "twrp_${DEVICE}" "device/samsung/${DEVICE}/AndroidProducts.mk"
+
+      - name: Build OrangeFox recovery
+        run: |
+          cd "$FOX_DIR"
+          export FOX_BUILD_DEVICE="$DEVICE"
+          export OF_MAINTAINER="${{ inputs.maintainer }}"
+          source "$GITHUB_WORKSPACE/fox/vars.sh"
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export LC_ALL=C
+          set +e
+          source build/envsetup.sh
+          lunch "twrp_${DEVICE}-eng"
+          set -e
+          mka adbd recoveryimage -j"$(nproc --all)"
+
+      - name: Verify and package for Odin
+        run: |
+          OUT="$FOX_DIR/out/target/product/$DEVICE"
+          ls -la "$OUT" | grep -i -E "recovery|orangefox" || true
+          bash "$GITHUB_WORKSPACE/scripts/samsung_finalize.sh" "$OUT/recovery.img" "$GITHUB_WORKSPACE/release"
+          cp -v "$OUT"/OrangeFox*.zip "$GITHUB_WORKSPACE/release/" 2>/dev/null || true
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrangeFox-${{ inputs.device }}-${{ github.run_number }}
+          path: release/*
+          if-no-files-found: error
+
+      - name: Publish GitHub release (recovery.img, Odin tar, zip)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ofox-${{ inputs.device }}-${{ github.run_number }}
+          name: OrangeFox ${{ inputs.device }} build ${{ github.run_number }} (UNTESTED)
+          prerelease: true
+          body: |
+            Untested OrangeFox build for ${{ inputs.device }}.
+            - recovery.img: flash from an existing TWRP/OrangeFox (Install -> Install Image -> Recovery)
+            - recovery.tar.md5: Odin, AP slot only (do NOT touch BL)
+            - OrangeFox-*.zip: install from inside OrangeFox
+          files: release/*
